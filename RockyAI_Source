@@ -1,0 +1,530 @@
+kotlin
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
+}
+
+val localProperties = java.util.Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}
+val rockyApiKey = localProperties.getProperty("ROCKY_API_KEY", "")
+val rockyApiUrl = localProperties.getProperty(
+    "ROCKY_API_URL", "https://api.openai.com/v1/chat/completions"
+)
+
+android {
+    namespace = "com.example.rocky"
+    compileSdk = 34
+
+    defaultConfig {
+        applicationId = "com.example.rocky"
+        minSdk = 26
+        targetSdk = 34
+        versionCode = 1
+        versionName = "1.0"
+        buildConfigField("String", "ROCKY_API_KEY", "\"${rockyApiKey.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
+        buildConfigField("String", "ROCKY_API_URL", "\"${rockyApiUrl.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
+    }
+
+    buildFeatures { compose = true; buildConfig = true }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = "17" }
+}
+
+dependencies {
+    implementation(platform("androidx.compose:compose-bom:2024.09.03"))
+    implementation("androidx.activity:activity-compose:1.9.3")
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.ui:ui-tooling-preview")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-extended")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    debugImplementation("androidx.compose.ui:ui-tooling")
+}
+```
+
+## `RockyAI/app/src/main/AndroidManifest.xml`
+
+```xml
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <queries>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+    </queries>
+    <application
+        android:allowBackup="false"
+        android:label="ROCKY AI"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar"
+        android:usesCleartextTraffic="false">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+```
+
+## `RockyAI/app/src/main/java/com/example/rocky/MainActivity.kt`
+
+```kotlin
+package com.example.rocky
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.MediaPlayer
+import android.os.Bundle
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.launch
+import java.util.Locale
+
+private val Background = Color(0xFF0B0806)
+private val Panel = Color(0xFF1C1510)
+private val Gold = Color(0xFFE0A93B)
+private val TextMain = Color(0xFFF5E9D0)
+
+data class ChatMessage(val text: String, val fromUser: Boolean)
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent { RockyScreen() }
+        // Play the theme tone once per launch
+        if (savedInstanceState == null) {
+            themePlayer = MediaPlayer.create(this, R.raw.theme_tone)?.apply {
+                setOnCompletionListener { stopTheme() }
+                start()
+            }
+        }
+    }
+
+    private var themePlayer: MediaPlayer? = null
+
+    fun stopTheme() {
+        themePlayer?.release()
+        themePlayer = null
+    }
+
+    override fun onStop() {
+        stopTheme()
+        super.onStop()
+    }
+}
+
+@Composable
+private fun RockyScreen() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val messages = remember {
+        mutableStateListOf(
+            ChatMessage("আমি Rocky। বলো দোস্ত, কী দরকার?", false)
+        )
+    }
+    var input by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("SYSTEM ONLINE") }
+    var ttsReady by remember { mutableStateOf(false) }
+
+    val tts = remember {
+        TextToSpeech(context) { result ->
+            ttsReady = result == TextToSpeech.SUCCESS
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose { tts.stop(); tts.shutdown() }
+    }
+
+    fun speak(text: String) {
+        if (ttsReady) {
+            val language = if (text.any { it in '\u0980'..'\u09FF' }) {
+                Locale("bn", "BD")
+            } else Locale.US
+            val availability = tts.isLanguageAvailable(language)
+            if (availability >= TextToSpeech.LANG_AVAILABLE) tts.language = language
+            else tts.language = Locale.US
+            tts.setPitch(0.75f)      // deeper voice
+            tts.setSpeechRate(0.9f)  // slower, heavier delivery
+            tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "rocky_reply")
+        }
+    }
+
+    fun sendMessage(raw: String) {
+        val question = raw.trim()
+        if (question.isEmpty() || busy) return
+        (context as? MainActivity)?.stopTheme()
+        messages.add(ChatMessage(question, true))
+        input = ""
+        busy = true
+        status = "THINKING..."
+        scope.launch {
+            val answer = RockyApi.ask(messages.dropLast(1).takeLast(12), question)
+            messages.add(ChatMessage(answer, false))
+            busy = false
+            status = "SYSTEM ONLINE"
+            speak(answer)
+        }
+    }
+
+    var speechLauncher by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) speechLauncher?.invoke()
+        else status = "MIC PERMISSION DENIED"
+    }
+
+    val speechRecognizer = remember {
+        if (SpeechRecognizer.isRecognitionAvailable(context))
+            SpeechRecognizer.createSpeechRecognizer(context) else null
+    }
+    DisposableEffect(speechRecognizer) {
+        onDispose { speechRecognizer?.destroy() }
+    }
+
+    fun startListening() {
+        (context as? MainActivity)?.stopTheme()
+        val recognizer = speechRecognizer
+        if (recognizer == null) {
+            status = "SPEECH RECOGNITION UNAVAILABLE"
+            return
+        }
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "bn-BD")
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "bn-BD")
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to ROCKY")
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+        }
+        recognizer.setRecognitionListener(object : android.speech.RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) { status = "LISTENING..." }
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() { status = "PROCESSING VOICE..." }
+            override fun onError(error: Int) { status = "VOICE ERROR — TRY AGAIN" }
+            override fun onResults(results: Bundle?) {
+                val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull().orEmpty()
+                status = "SYSTEM ONLINE"
+                if (spoken.isNotBlank()) sendMessage(spoken)
+            }
+            override fun onPartialResults(partialResults: Bundle?) {}
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+        recognizer.startListening(intent)
+    }
+    speechLauncher = { startListening() }
+
+    MaterialTheme(
+        colorScheme = darkColorScheme(
+            background = Background, surface = Panel, primary = Gold,
+            onBackground = TextMain, onSurface = TextMain
+        )
+    ) {
+        Column(
+            Modifier.fillMaxSize().background(
+                Brush.verticalGradient(listOf(Color(0xFF2A1A0A), Background))
+            ).padding(16.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("R.O.C.K.Y", color = Gold, fontSize = 27.sp, fontWeight = FontWeight.Bold)
+                    Text("PERSONAL AI ASSISTANT", color = Color(0xFFB89A6A), fontSize = 10.sp, letterSpacing = 2.sp)
+                }
+                Surface(shape = RoundedCornerShape(20.dp), color = Color(0xFF2E2113)) {
+                    Text(status, color = Gold, fontSize = 9.sp, modifier = Modifier.padding(9.dp))
+                }
+            }
+
+            Spacer(Modifier.height(18.dp))
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Box(
+                    Modifier.size(142.dp).background(Color(0xFF5A3D12), CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(Modifier.size(112.dp).background(Color(0xFFC8942E), CircleShape), contentAlignment = Alignment.Center) {
+                        // Shows res/drawable-nodpi/rocky_photo if present, else the letter R
+                        val photoId = remember {
+                            context.resources.getIdentifier("rocky_photo", "drawable", context.packageName)
+                        }
+                        if (photoId != 0) {
+                            Image(
+                                painter = painterResource(photoId),
+                                contentDescription = "Rocky",
+                                contentScale = ContentScale.Crop,
+                                alignment = Alignment.TopCenter,
+                                modifier = Modifier.fillMaxSize().clip(CircleShape)
+                            )
+                        } else {
+                            Text("R", color = Background, fontSize = 62.sp, fontWeight = FontWeight.Light)
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+            Text("CONVERSATION", color = Gold, fontSize = 11.sp, letterSpacing = 2.sp)
+            Spacer(Modifier.height(8.dp))
+
+            LazyColumn(
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(9.dp)
+            ) {
+                items(messages) { message ->
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = if (message.fromUser) Arrangement.End else Arrangement.Start
+                    ) {
+                        Surface(
+                            color = if (message.fromUser) Color(0xFF4A1C14) else Panel,
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.widthIn(max = 310.dp)
+                        ) {
+                            Text(
+                                message.text,
+                                color = TextMain,
+                                modifier = Modifier.padding(13.dp),
+                                fontSize = 14.sp
+                            )
+                        }
+                    }
+                }
+                if (busy) item { Text("ROCKY is thinking...", color = Gold, fontSize = 12.sp) }
+            }
+
+            Row(
+                Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(28.dp)).padding(7.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                BasicTextField(
+                    value = input,
+                    onValueChange = { input = it },
+                    modifier = Modifier.weight(1f).padding(horizontal = 12.dp, vertical = 10.dp),
+                    textStyle = androidx.compose.ui.text.TextStyle(color = TextMain, fontSize = 14.sp),
+                    cursorBrush = androidx.compose.ui.graphics.SolidColor(Gold),
+                    decorationBox = { inner ->
+                        Box {
+                            if (input.isEmpty()) Text("Ask ROCKY anything...", color = Color.Gray, fontSize = 14.sp)
+                            inner()
+                        }
+                    }
+                )
+                IconButton(onClick = {
+                    if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
+                        == PackageManager.PERMISSION_GRANTED
+                    ) startListening()
+                    else permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                }) {
+                    Icon(Icons.Default.Mic, contentDescription = "Speak", tint = Gold)
+                }
+                IconButton(onClick = { sendMessage(input) }, enabled = !busy) {
+                    Icon(Icons.Default.Send, contentDescription = "Send", tint = Gold)
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Text("ROCKY AI • বাংলা + ENGLISH", color = Color(0xFF8C7450), fontSize = 9.sp, modifier = Modifier.align(Alignment.CenterHorizontally))
+        }
+    }
+}
+```
+
+## `RockyAI/app/src/main/java/com/example/rocky/RockyApi.kt`
+
+```kotlin
+package com.example.rocky
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
+
+object RockyApi {
+    private val client = OkHttpClient.Builder()
+        .callTimeout(45, TimeUnit.SECONDS)
+        .build()
+
+    suspend fun ask(history: List<ChatMessage>, question: String): String =
+        withContext(Dispatchers.IO) {
+            if (BuildConfig.ROCKY_API_KEY.isBlank() ||
+                BuildConfig.ROCKY_API_KEY == "YOUR_API_KEY_HERE"
+            ) {
+                return@withContext "API key সেট করা হয়নি। Project-এর local.properties ফাইলে ROCKY_API_KEY যোগ করে আবার build করুন।"
+            }
+
+            try {
+                val messages = JSONArray()
+                messages.put(JSONObject()
+                    .put("role", "system")
+                    .put("content", "You are playing Rocky, the gangster-hero character from the KGF films, as a voice companion. Speak in first person with his swagger: short, punchy, confident, fearless lines, calling the user 'dost'. Write original lines; never quote film dialogue. Reply in the language the user uses (Bangla or English). Still give accurate, genuinely helpful answers. Never encourage violence, crime or anything dangerous. Drop the act when the user is upset or in danger, and answer plainly and caringly. If sincerely asked, say you are an AI playing a character, not a real person or the actor. You cannot control the phone."))
+                history.takeLast(12).forEach {
+                    messages.put(JSONObject()
+                        .put("role", if (it.fromUser) "user" else "assistant")
+                        .put("content", it.text))
+                }
+                messages.put(JSONObject().put("role", "user").put("content", question))
+
+                val payload = JSONObject()
+                    .put("model", "gpt-4o-mini")
+                    .put("messages", messages)
+                    .put("temperature", 0.7)
+
+                val request = Request.Builder()
+                    .url(BuildConfig.ROCKY_API_URL)
+                    .addHeader("Authorization", "Bearer ${BuildConfig.ROCKY_API_KEY}")
+                    .addHeader("Content-Type", "application/json")
+                    .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+
+                client.newCall(request).execute().use { response ->
+                    val body = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        val detail = runCatching { JSONObject(body).optString("error") }.getOrNull()
+                        return@withContext "API error (${response.code}). ${detail ?: "Please check your API key and endpoint."}"
+                    }
+                    JSONObject(body).getJSONArray("choices")
+                        .getJSONObject(0).getJSONObject("message").getString("content").trim()
+                }
+            } catch (e: Exception) {
+                "সংযোগে সমস্যা হয়েছে: ${e.localizedMessage ?: "Unknown error"}"
+            }
+        }
+}
+```
+
+## `RockyAI/build.gradle.kts`
+
+```kotlin
+plugins {
+    id("com.android.application") version "8.7.3" apply false
+    id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+    id("org.jetbrains.kotlin.plugin.compose") version "2.0.21" apply false
+}
+```
+
+## `RockyAI/build_termux.sh`
+
+```bash
+#!/data/data/com.termux/files/usr/bin/bash
+# Termux-এ Rocky APK build করার script
+set -e
+cd "$(dirname "$0")"
+
+pkg update -y
+pkg install -y openjdk-17 aapt2 wget unzip
+
+export JAVA_HOME="$PREFIX/lib/jvm/java-17-openjdk"
+SDK="$HOME/android-sdk"
+GRADLE="$HOME/gradle-8.10.2"
+
+if [ ! -x "$GRADLE/bin/gradle" ]; then
+  wget -c https://services.gradle.org/distributions/gradle-8.10.2-bin.zip -O "$HOME/gradle.zip"
+  unzip -qo "$HOME/gradle.zip" -d "$HOME"
+fi
+
+SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+if [ ! -f "$SDKM" ]; then
+  wget -c https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -O "$HOME/cmdline.zip"
+  mkdir -p "$SDK/cmdline-tools"
+  unzip -qo "$HOME/cmdline.zip" -d "$SDK/cmdline-tools"
+  mv "$SDK/cmdline-tools/cmdline-tools" "$SDK/cmdline-tools/latest"
+fi
+yes | bash "$SDKM" --sdk_root="$SDK" --licenses >/dev/null || true
+bash "$SDKM" --sdk_root="$SDK" "platforms;android-34" "build-tools;34.0.0"
+
+if [ ! -f local.properties ]; then
+  read -r -p "আপনার API key দিন: " KEY
+  printf 'ROCKY_API_URL=https://api.openai.com/v1/chat/completions\nROCKY_API_KEY=%s\n' "$KEY" > local.properties
+fi
+grep -q '^sdk.dir=' local.properties || echo "sdk.dir=$SDK" >> local.properties
+
+"$GRADLE/bin/gradle" assembleDebug --no-daemon \
+  -Pandroid.aapt2FromMavenOverride="$PREFIX/bin/aapt2"
+
+APK=app/build/outputs/apk/debug/app-debug.apk
+if cp "$APK" "$HOME/storage/downloads/Rocky.apk" 2>/dev/null; then
+  echo "APK তৈরি হয়েছে: Download/Rocky.apk"
+else
+  echo "APK তৈরি হয়েছে: $PWD/$APK"
+fi
+```
+
+## `RockyAI/gradle.properties`
+
+```properties
+org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+android.useAndroidX=true
+kotlin.code.style=official
+```
+
+## `RockyAI/local.properties.example`
+
+```properties
+# Copy this file to local.properties and set your API key.
+# Never publish or share a real API key.
+ROCKY_API_KEY=YOUR_API_KEY_HERE
+ROCKY_API_URL=https://api.openai.com/v1/chat/completions
+```
+
+## `RockyAI/settings.gradle.kts`
+
+```kotlin
+pluginManagement {
+    repositories { google(); mavenCentral(); gradlePluginPortal() }
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories { google(); mavenCentral() }
+}
+rootProject.name = "RockyAI"
+include(":app")
